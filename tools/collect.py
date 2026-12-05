@@ -43,6 +43,29 @@ def get(url, gap, tries=6):
     return None
 
 
+DATES_FILE = os.path.join(ROOT, "tools", "issue_dates.json")
+
+
+def load_dates():
+    try:
+        return json.load(open(DATES_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def ndl_issue_date(url):
+    """記事の詳細ページから号の日付(表紙の日付)を取る。例: 7302号 2026年10月3日 -> 2026-10-03"""
+    body = get(url, gap=6, tries=4)
+    if body is None:
+        return ""
+    h = body.decode("utf-8", "replace")
+    m = re.search(r'breadcrumb-book-volume[^>]*>(?:<!--\[-->)?([^<]+)<', h)
+    d = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", m.group(1)) if m else None
+    if not d:
+        d = re.search(r"\):(\d{4})\.(\d{1,2})\.(\d{1,2})", h)
+    return "%s-%02d-%02d" % (d.group(1), int(d.group(2)), int(d.group(3))) if d else ""
+
+
 def ndl(src, since):
     q = urllib.parse.urlencode({"any": src["query"], "from": since, "cnt": "500"})
     body = get("https://ndlsearch.ndl.go.jp/api/opensearch?" + q, gap=12)
@@ -80,6 +103,9 @@ def fujisan(src):
         for d in data if isinstance(data, list) else [data]:
             if isinstance(d, dict) and d.get("@type") == "Product" and d.get("description"):
                 issue, toc = d.get("name", ""), d["description"]
+    rel = re.search(r"最新号[：:][^(（]*[(（]発売日(\d{4})年(\d{1,2})月(\d{1,2})日", s)
+    if issue and rel:
+        issue += "(%d/%d発売)" % (int(rel.group(2)), int(rel.group(3)))
     canon = re.search(r'<link rel="canonical" href="([^"]+)"', s)
     page = canon.group(1) if canon else url
     toc = html.unescape(toc)
@@ -110,14 +136,20 @@ def main():
     p.add_argument("--only", choices=["ndl", "fujisan"])
     p.add_argument("--months", type=int, default=2, help="国会図書館: 何か月前の月初から")
     p.add_argument("--out")
+    p.add_argument("--mags", help="テスト用: この文字列を含む雑誌だけ(カンマ区切り)")
     a = p.parse_args()
     srcs = json.load(open(os.path.join(ROOT, "tools", "sources.json"), encoding="utf-8"))
+    if a.mags:
+        keys = a.mags.split(",")
+        for k in ("ndl", "fujisan"):
+            srcs[k] = [x for x in srcs[k] if any(m in x["name"] for m in keys)]
     today = datetime.date.today()
     y, m = today.year, today.month - a.months
     while m <= 0:
         y, m = y - 1, m + 12
     since = "%04d-%02d" % (y, m)
     done = picked_urls()
+    dates = load_dates()
     lines = ["# 見出し候補 %s" % today, "",
              "国会図書館: %s以降に索引された記事 / Fujisan: 最新号の目次。picks/ 掲載済みの国会図書館記事は除外。" % since, ""]
     failed = []
@@ -128,6 +160,14 @@ def main():
             if items is None:
                 failed.append("国会図書館:" + src["name"]); continue
             items = [x for x in items if x["url"] not in done]
+            for x in items:  # 号ごとに1回だけ詳細ページを見て日付を取る(結果はキャッシュ)
+                if x["issue"] not in dates:
+                    log("  号の日付", x["issue"])
+                    dates[x["issue"]] = ndl_issue_date(x["url"])
+                    json.dump(dates, open(DATES_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=0, sort_keys=True)
+                if dates.get(x["issue"]):
+                    y, mo, d = dates[x["issue"]].split("-")
+                    x["issue"] += "(%d/%d/%d号)" % (int(y), int(mo), int(d))
             lines += ["## %s [%s] 国会図書館 %d本" % (src["name"], src["genre"], len(items)), ""]
             for x in items:
                 sec = "【%s】" % x["section"] if x["section"] else ""
